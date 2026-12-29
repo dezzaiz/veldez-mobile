@@ -1,0 +1,318 @@
+name: Build Veldez Mobile
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-veldez-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  NODE_VERSION: 24.22.3
+  GRADLE_VERSION: 9.3.1
+  TZ: Asia/Jakarta
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free unused runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          if [ -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" ]; then
+            sudo find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -mindepth 1 -maxdepth 1 ! -name "28.2.13676358" -exec rm -rf {} + || true
+          fi
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: false
+
+      - name: Cache pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: pub-cache-${{ runner.os }}-${{ runner.arch }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('app/pubspec.lock', 'packages/*/pubspec.lock') }}
+          restore-keys: |
+            pub-cache-${{ runner.os }}-${{ runner.arch }}-${{ env.FLUTTER_VERSION }}-
+
+      - name: Render 120fps Mist Glass intro video
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y ffmpeg libcairo2-dev pkg-config python3-dev gpgv
+          python3 -m pip install --break-system-packages pycairo pillow numpy || pip install pycairo pillow numpy
+          python3 tooling/render_veldez_intro.py
+          mkdir -p dist
+          cp tooling/out/veldez_mobile_intro_120fps.mp4 dist/veldez_mobile_intro_120fps.mp4
+
+      - name: Configure permanent production release keystore
+        env:
+          VELDEZ_KEYSTORE_B64: ${{ secrets.VELDEZ_KEYSTORE_B64 }}
+          VELDEZ_STORE_PASSWORD: ${{ secrets.VELDEZ_STORE_PASSWORD }}
+          VELDEZ_KEY_ALIAS: ${{ secrets.VELDEZ_KEY_ALIAS }}
+          VELDEZ_KEY_PASSWORD: ${{ secrets.VELDEZ_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import os, base64
+          ks_b64 = os.environ["VELDEZ_KEYSTORE_B64"]
+          raw_path = "/tmp/veldez-raw.p12"
+          ks_path = os.path.abspath("app/android/veldez-release.p12")
+          with open(raw_path, "wb") as f:
+              f.write(base64.b64decode(ks_b64))
+          os.chmod(raw_path, 0o600)
+          with open("app/android/key.properties", "w") as f:
+              f.write(f"storeFile={ks_path}\n")
+              f.write(f"storePassword={os.environ['VELDEZ_STORE_PASSWORD']}\n")
+              f.write(f"keyAlias={os.environ['VELDEZ_KEY_ALIAS']}\n")
+              f.write(f"keyPassword={os.environ['VELDEZ_KEY_PASSWORD']}\n")
+          PY
+          rm -f app/android/veldez-release.p12
+          keytool -importkeystore -noprompt \
+            -srckeystore /tmp/veldez-raw.p12 -srcstoretype PKCS12 -srcstorepass "$VELDEZ_STORE_PASSWORD" \
+            -destkeystore app/android/veldez-release.p12 -deststoretype PKCS12 -deststorepass "$VELDEZ_STORE_PASSWORD"
+          rm -f /tmp/veldez-raw.p12
+          chmod 600 app/android/veldez-release.p12 app/android/key.properties
+          keytool -list -v -storetype PKCS12 -keystore app/android/veldez-release.p12 -storepass "$VELDEZ_STORE_PASSWORD" -alias "$VELDEZ_KEY_ALIAS" | grep -E "Alias name:|Entry type:|Owner:"
+
+      - name: Restore runtime download cache
+        id: runtime-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          restore-keys: runtime-downloads-v1-
+
+      - name: Build the arm64 runtime
+        env:
+          UPDATE_DEB_LOCK: '1'
+        run: |
+          set -euo pipefail
+          bash runtime/build-runtime.sh arm64-v8a
+
+      - name: Check the runtime bundle
+        run: python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Save runtime download cache
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
+
+      - name: Free disk space before Gradle multi-ABI builds
+        run: |
+          rm -rf runtime/.work runtime/.cache runtime/out/*/debug
+          df -h /
+
+      - name: Install the Android NDK used by the native helpers
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" --install "ndk;28.2.13676358"
+
+      - name: Flutter dependencies, l10n, and local.properties
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+
+      - name: Build, verify, and stage Universal (All-Phone) APK
+        env:
+          DSH_MAVEN_MIRRORS: '0'
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          BUILD_CODE=$(python3 tooling/build_number.py)
+          echo "BUILD_CODE=$BUILD_CODE" >> "$GITHUB_ENV"
+          echo "=== Building flavor: universal (BUILD_CODE=$BUILD_CODE) ==="
+          df -h /
+          if ! bash tooling/build-apk.sh --no-companion --no-star --keep-daemon -n "$BUILD_CODE" -f universal; then
+            echo "=== FAILURE DIAGNOSTICS FOR universal ==="
+            df -h
+            ls -la app/android/ || true
+            (cd app/android && ./gradlew assembleUniversalRelease --stacktrace --no-daemon) || true
+            exit 1
+          fi
+          mkdir -p dist
+          cp app/build/app/outputs/flutter-apk/app-universal-release.apk dist/veldez-mobile-universal.apk
+          APKSIGNER=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          echo "=== Verifying dist/veldez-mobile-universal.apk ==="
+          "$APKSIGNER" verify --verbose --print-certs dist/veldez-mobile-universal.apk | tee /tmp/sig.txt
+          grep -q "^Verifies$" /tmp/sig.txt
+          grep -q "CN=Veldez Mobile" /tmp/sig.txt
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" /tmp/sig.txt
+          grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" /tmp/sig.txt
+          (cd dist && sha256sum veldez-mobile-universal.apk > veldez-mobile-universal.apk.sha256 && sha256sum veldez_mobile_intro_120fps.mp4 > veldez_mobile_intro_120fps.mp4.sha256)
+          rm -rf app/build/app/intermediates/incremental/package*
+          ls -lh dist/
+          df -h /
+
+      - name: Upload Universal (All-Phone) APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veldez-mobile-universal-apk
+          path: |
+            dist/veldez-mobile-universal.apk
+            dist/veldez-mobile-universal.apk.sha256
+            dist/veldez_mobile_intro_120fps.mp4
+            dist/veldez_mobile_intro_120fps.mp4.sha256
+          if-no-files-found: error
+
+      - name: Publish Universal (All-Phone) APK to GitHub Release immediately
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          files: |
+            dist/veldez-mobile-universal.apk
+            dist/veldez-mobile-universal.apk.sha256
+            dist/veldez_mobile_intro_120fps.mp4
+            dist/veldez_mobile_intro_120fps.mp4.sha256
+          generate_release_notes: true
+
+      - name: Build remaining Veldez APK variants (arm64, arm32, arm64full)
+        env:
+          DSH_MAVEN_MIRRORS: '0'
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          build_one() {
+            local fl="$1"
+            shift
+            echo "=== Building flavor: $fl (BUILD_CODE=$BUILD_CODE) ==="
+            df -h /
+            if ! bash tooling/build-apk.sh --no-companion --no-star "$@" -n "$BUILD_CODE" -f "$fl"; then
+              echo "=== FAILURE DIAGNOSTICS FOR $fl ==="
+              df -h
+              ls -la app/android/ || true
+              task_cap="assemble$(echo "${fl:0:1}" | tr '[:lower:]' '[:upper:]')${fl:1}Release"
+              (cd app/android && ./gradlew "$task_cap" --stacktrace --no-daemon) || true
+              exit 1
+            fi
+            rm -rf app/build/app/intermediates/incremental/package*
+          }
+          build_one arm64 --keep-daemon
+          build_one arm32 --keep-daemon
+          build_one arm64full
+
+      - name: Stage APKs, verify release signatures, and compute checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/app/outputs/flutter-apk/app-arm64-release.apk dist/veldez-mobile-arm64.apk
+          cp app/build/app/outputs/flutter-apk/app-arm32-release.apk dist/veldez-mobile-arm32.apk
+          cp app/build/app/outputs/flutter-apk/app-arm64full-release.apk dist/veldez-mobile-full-agent-arm64.apk
+          APKSIGNER=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          for apk in dist/*.apk; do
+            echo "=== Verifying $apk ==="
+            "$APKSIGNER" verify --verbose --print-certs "$apk" | tee /tmp/sig.txt
+            grep -q "^Verifies$" /tmp/sig.txt
+            grep -q "CN=Veldez Mobile" /tmp/sig.txt
+            grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" /tmp/sig.txt
+            grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" /tmp/sig.txt
+          done
+          (cd dist && for f in *.apk *.mp4; do sha256sum "$f" > "$f.sha256"; done && sha256sum *.apk *.mp4 > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veldez-mobile-android
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish Android APKs and intro video to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          files: dist/*
+          generate_release_notes: true
+
+  ios:
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Build unsigned iOS app
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+          flutter build ios --release --no-codesign --build-name=1.0.0 --build-number=100
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          mkdir -p dist Payload
+          cp -R app/build/ios/iphoneos/Runner.app Payload/
+          zip -qry dist/veldez-mobile-ios-unsigned.ipa Payload
+          shasum -a 256 dist/veldez-mobile-ios-unsigned.ipa > dist/veldez-mobile-ios-unsigned.ipa.sha256
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veldez-mobile-ios
+          path: |
+            dist/veldez-mobile-ios-unsigned.ipa
+            dist/veldez-mobile-ios-unsigned.ipa.sha256
+          if-no-files-found: error
+
+      - name: Attach unsigned IPA to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          files: |
+            dist/veldez-mobile-ios-unsigned.ipa
+            dist/veldez-mobile-ios-unsigned.ipa.sha256
+          generate_release_notes: true

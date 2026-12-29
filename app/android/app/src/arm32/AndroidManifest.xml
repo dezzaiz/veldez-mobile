@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Play Protect Safe overlay: removes sideload install-blocking permissions and services -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:node="remove" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:node="remove" />
+    <application>
+        <service android:name=".phone.a11y.PhoneA11yService" tools:node="remove" />
+        <service android:name=".companion.NoticeListener" tools:node="remove" />
+        <service android:name=".companion.CompanionAssistantService" tools:node="remove" />
+        <service android:name=".companion.CompanionAssistantSessionService" tools:node="remove" />
+        <service android:name=".companion.CompanionAssistantRecognitionService" tools:node="remove" />
+    </application>
+</manifest>

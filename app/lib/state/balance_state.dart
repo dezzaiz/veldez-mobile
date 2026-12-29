@@ -1,0 +1,356 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'account_state.dart';
+import 'settings_state.dart';
+import 'veldez_api.dart';
+
+/// Veldez API key quota snapshot (`GET https://veldez.eu.cc/api/me`).
+/// Retains the legacy field names so existing balance widgets keep compiling.
+class DeepSeekBalance {
+  const DeepSeekBalance({
+    required this.currency,
+    required this.total,
+    this.granted,
+    this.toppedUp,
+    this.available = true,
+    this.keyName,
+    this.used,
+    this.limit,
+    this.exp,
+  });
+
+  final String currency;
+  final double total;
+  final double? granted;
+  final double? toppedUp;
+  final bool available;
+
+  /// Veldez `/api/me` fields.
+  final String? keyName;
+  final num? used;
+  final num? limit;
+  final String? exp;
+
+  bool get isVeldezQuota => limit != null || used != null || keyName != null;
+
+  String get quotaSummary {
+    if (limit != null && limit! > 0) {
+      return 'Kuota: ${used ?? 0} / $limit';
+    }
+    if (used != null) return 'Terpakai: $used';
+    return '$symbol${total.toStringAsFixed(2)}';
+  }
+
+  String get symbol => isVeldezQuota ? '' : (currency == 'USD' ? r'$' : '¥');
+}
+
+/// Wallets of the signed-in DeepSeek account (null when signed out or not yet
+/// known). A separate seam so tests and engines without the account service can
+/// stub it out without standing up the account stack.
+final accountWalletBalanceProvider = Provider<AccountBalance?>((ref) => ref.watch(accountBalanceProvider).value);
+
+/// The signed-in account's wallets as one balance (CNY preferred): recharge is
+/// [DeepSeekBalance.toppedUp], bonus is [DeepSeekBalance.granted].
+DeepSeekBalance? balanceFromAccount(AccountBalance account) {
+  final wallets = [...account.recharge, ...account.bonus];
+  if (wallets.isEmpty) return null;
+  final currency = wallets.any((w) => w.currency == 'CNY') ? 'CNY' : wallets.first.currency;
+  double sum(List<AccountWallet> list) =>
+      list.where((w) => w.currency == currency).fold(0.0, (total, w) => total + (double.tryParse(w.balance) ?? 0));
+  final recharge = sum(account.recharge);
+  final bonus = sum(account.bonus);
+  return DeepSeekBalance(currency: currency, total: recharge + bonus, granted: bonus, toppedUp: recharge);
+}
+
+/// Outcome of one balance request.
+sealed class BalanceResult {
+  const BalanceResult();
+}
+
+final class BalanceOk extends BalanceResult {
+  const BalanceOk(this.balance);
+  final DeepSeekBalance balance;
+}
+
+/// 401 / 403: the key is wrong or revoked.
+final class BalanceInvalidKey extends BalanceResult {
+  const BalanceInvalidKey();
+}
+
+/// Offline, timeout, 5xx, unexpected body: nothing to tell the person.
+final class BalanceUnavailable extends BalanceResult {
+  const BalanceUnavailable();
+}
+
+/// Parses either Veldez `/api/me` (`{name, used, limit, exp}`) or legacy balance JSON.
+DeepSeekBalance? parseBalance(Object? json) {
+  if (json is! Map) return null;
+  if (json.containsKey('used') || json.containsKey('limit') || json.containsKey('name')) {
+    final info = VeldezKeyInfo.fromJson(json);
+    if (info == null) return null;
+    final remaining = info.limit > 0 ? (info.limit - info.used).clamp(0, info.limit).toDouble() : 0.0;
+    return DeepSeekBalance(
+      currency: 'REQ',
+      total: remaining,
+      granted: info.limit.toDouble(),
+      toppedUp: info.used.toDouble(),
+      available: info.limit <= 0 || info.used < info.limit,
+      keyName: info.name,
+      used: info.used,
+      limit: info.limit,
+      exp: info.exp,
+    );
+  }
+  final infos = json['balance_infos'];
+  if (infos is! List || infos.isEmpty) return null;
+  final entries = infos.whereType<Map>().toList();
+  if (entries.isEmpty) return null;
+  final info = entries.firstWhere((e) => e['currency'] == 'CNY', orElse: () => entries.first);
+  double? amount(Object? v) => v is num ? v.toDouble() : (v is String ? double.tryParse(v) : null);
+  final total = amount(info['total_balance']);
+  if (total == null) return null;
+  return DeepSeekBalance(
+    currency: info['currency'] is String ? info['currency'] as String : 'CNY',
+    total: total,
+    granted: amount(info['granted_balance']),
+    toppedUp: amount(info['topped_up_balance']),
+    available: json['is_available'] != false,
+  );
+}
+
+/// Maps an HTTP status + body to a [BalanceResult].
+BalanceResult balanceResultOf(int status, String body) {
+  if (status == 401 || status == 403) return const BalanceInvalidKey();
+  if (status != 200) return const BalanceUnavailable();
+  try {
+    final decoded = jsonDecode(body);
+    if (decoded is Map && decoded['error'] != null) return const BalanceInvalidKey();
+    final balance = parseBalance(decoded);
+    return balance == null ? const BalanceUnavailable() : BalanceOk(balance);
+  } on FormatException {
+    return const BalanceUnavailable();
+  }
+}
+
+typedef BalanceFetcher = Future<BalanceResult> Function(String apiKey);
+
+const deepSeekBalanceUrl = veldezMeUrl;
+const deepSeekTopUpUrl = veldezOrigin;
+
+/// Fetches Veldez API key quota from `GET https://veldez.eu.cc/api/me`.
+Future<BalanceResult> fetchDeepSeekBalance(String apiKey) async {
+  final result = await checkVeldezKey(apiKey);
+  return switch (result) {
+    VeldezKeyCheckOk(:final info) => BalanceOk(
+        DeepSeekBalance(
+          currency: 'REQ',
+          total: info.limit > 0 ? (info.limit - info.used).clamp(0, info.limit).toDouble() : 0.0,
+          granted: info.limit.toDouble(),
+          toppedUp: info.used.toDouble(),
+          available: info.limit <= 0 || info.used < info.limit,
+          keyName: info.name,
+          used: info.used,
+          limit: info.limit,
+          exp: info.exp,
+        ),
+      ),
+    VeldezKeyCheckInvalid() => const BalanceInvalidKey(),
+    VeldezKeyCheckOffline() => const BalanceUnavailable(),
+  };
+}
+
+/// Swappable for tests.
+final balanceFetcherProvider = Provider<BalanceFetcher>((ref) => fetchDeepSeekBalance);
+
+enum BalanceStatus {
+  /// No API key saved in the app.
+  noKey,
+
+  /// Not asked yet / first request in flight.
+  unknown,
+  ok,
+  invalidKey,
+
+  /// Last request failed quietly; [BalanceState.balance] may still hold an
+  /// older value.
+  unavailable,
+}
+
+class BalanceState {
+  const BalanceState({
+    this.status = BalanceStatus.unknown,
+    this.balance,
+    this.checkedAt,
+    this.threshold = defaultLowBalanceThreshold,
+    this.dismissed = false,
+    this.loading = false,
+  });
+
+  final BalanceStatus status;
+
+  /// Last good answer (kept through later offline failures).
+  final DeepSeekBalance? balance;
+  final DateTime? checkedAt;
+
+  /// Warn below this amount; 0 turns the warning off.
+  final double threshold;
+
+  /// The low-balance banner was closed in this app run.
+  final bool dismissed;
+  final bool loading;
+
+  bool get isLow {
+    final b = balance;
+    if (b == null || status == BalanceStatus.noKey) return false;
+    if (!b.available) return true;
+    return threshold > 0 && b.total < threshold;
+  }
+
+  /// Threshold 0 (「不提醒」) turns the banner off entirely, also when the balance
+  /// can no longer pay: someone on other providers' models doesn't need it.
+  bool get showBanner => threshold > 0 && isLow && !dismissed;
+
+  BalanceState copyWith({
+    BalanceStatus? status,
+    DeepSeekBalance? balance,
+    bool clearBalance = false,
+    DateTime? checkedAt,
+    double? threshold,
+    bool? dismissed,
+    bool? loading,
+  }) => BalanceState(
+    status: status ?? this.status,
+    balance: clearBalance ? null : (balance ?? this.balance),
+    checkedAt: checkedAt ?? this.checkedAt,
+    threshold: threshold ?? this.threshold,
+    dismissed: dismissed ?? this.dismissed,
+    loading: loading ?? this.loading,
+  );
+}
+
+const defaultLowBalanceThreshold = 5.0;
+
+/// Choices offered for the low-balance line (0 = 不提醒).
+const lowBalanceThresholds = [0.0, 1.0, 5.0, 10.0, 20.0, 50.0];
+
+/// Balance of the key saved in the app.
+///
+/// [refresh] is called when the chat or settings opens, when the usage sheet
+/// opens and after each turn; it asks the API at most once a minute (a key
+/// change resets that). Offline and server errors are silent.
+class BalanceController extends Notifier<BalanceState> {
+  static const _thresholdKey = 'low_balance_threshold';
+  static const minInterval = Duration(minutes: 1);
+
+  /// Overridable clock for tests.
+  static DateTime Function() now = DateTime.now;
+
+  String _key = '';
+  DateTime? _lastAttempt;
+  Future<void>? _inflight;
+  double? _threshold;
+  var _generation = 0;
+
+  @override
+  BalanceState build() {
+    final key = ref.watch(settingsProvider.select((s) => s.apiKey.trim()));
+    if (key != _key) {
+      _key = key;
+      _lastAttempt = null;
+      _inflight = null;
+      _generation++;
+    }
+    if (_threshold == null) unawaited(_loadThreshold());
+    final threshold = _threshold ?? defaultLowBalanceThreshold;
+    if (key.isEmpty) {
+      // Signed in with a DeepSeek account instead of a key: use the account's wallets.
+      final account = ref.watch(accountWalletBalanceProvider);
+      final fromAccount = account == null ? null : balanceFromAccount(account);
+      if (fromAccount != null) {
+        return BalanceState(status: BalanceStatus.ok, balance: fromAccount, checkedAt: now(), threshold: threshold);
+      }
+      return BalanceState(status: BalanceStatus.noKey, threshold: threshold);
+    }
+    Future.microtask(refresh);
+    return BalanceState(threshold: threshold, loading: true);
+  }
+
+  Future<void> _loadThreshold() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getDouble(_thresholdKey);
+      _threshold = saved ?? defaultLowBalanceThreshold;
+    } catch (_) {
+      _threshold = defaultLowBalanceThreshold;
+    }
+    if (ref.mounted && state.threshold != _threshold) {
+      state = state.copyWith(threshold: _threshold);
+    }
+  }
+
+  /// Asks the API unless it was asked less than a minute ago.
+  Future<void> refresh() {
+    if (!ref.mounted) return Future.value();
+    final key = _key;
+    if (key.isEmpty) {
+      final last = _lastAttempt;
+      if (ref.read(accountProvider).signedIn && (last == null || now().difference(last) >= minInterval)) {
+        _lastAttempt = now();
+        ref.invalidate(accountBalanceProvider);
+      }
+      return Future.value();
+    }
+    if (_inflight case final pending?) return pending;
+    final last = _lastAttempt;
+    if (last != null && now().difference(last) < minInterval) {
+      return Future.value();
+    }
+    _lastAttempt = now();
+    final generation = _generation;
+    final fetch = ref.read(balanceFetcherProvider);
+    if (!state.loading) state = state.copyWith(loading: true);
+    return _inflight = () async {
+      try {
+        final result = await fetch(key);
+        if (!ref.mounted || generation != _generation) return;
+        state = switch (result) {
+          BalanceOk(:final balance) => state.copyWith(
+            status: BalanceStatus.ok,
+            balance: balance,
+            checkedAt: now(),
+            loading: false,
+          ),
+          BalanceInvalidKey() => state.copyWith(
+            status: BalanceStatus.invalidKey,
+            clearBalance: true,
+            checkedAt: now(),
+            loading: false,
+          ),
+          BalanceUnavailable() => state.copyWith(status: BalanceStatus.unavailable, loading: false),
+        };
+      } finally {
+        if (generation == _generation) _inflight = null;
+      }
+    }();
+  }
+
+  Future<void> setThreshold(double value) async {
+    _threshold = value;
+    state = state.copyWith(threshold: value, dismissed: false);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble(_thresholdKey, value);
+    } catch (_) {
+      // Kept for this run.
+    }
+  }
+
+  /// Hides the low-balance banner until the app restarts.
+  void dismissBanner() => state = state.copyWith(dismissed: true);
+}
+
+final balanceProvider = NotifierProvider<BalanceController, BalanceState>(BalanceController.new);
